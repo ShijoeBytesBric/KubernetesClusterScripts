@@ -67,6 +67,8 @@ step_terraform() {
             die "Legacy container addresses detected. Follow the README state migration steps first."
         fi
     fi
+    banner "Check Proxmox API token permissions"
+    python3 "$SCRIPTS_DIR/bootstrap_access.py" --terraform-dir "$TERRAFORM_DIR" --apply
     # Review the plan before approving; do not automatically upgrade providers.
     tf apply
 }
@@ -119,7 +121,7 @@ step_destroy() {
 }
 
 usage() {
-    echo "Usage: $0 [--destroy | --ansible | --from-step {1|2|3|4} | --help]"
+    echo "Usage: $0 [--destroy | --ansible | --from-step {1|2|3|4} | --check-access | --help]"
 }
 
 main() {
@@ -127,6 +129,16 @@ main() {
     case "${1:-}" in
         "") [[ $# -eq 0 ]] || die "Unexpected arguments" ;;
         --help|-h) usage; return ;;
+        --check-access)
+            [[ $# -eq 1 ]] || die "Unexpected arguments"
+            require_command terraform
+            require_command python3
+            require_command pveum
+            [[ "$(id -u)" == 0 ]] || die "Access checks require root on the owning Proxmox node"
+            tf init
+            python3 "$SCRIPTS_DIR/bootstrap_access.py" --terraform-dir "$TERRAFORM_DIR"
+            return
+            ;;
         --destroy)
             [[ $# -eq 1 ]] || die "Unexpected arguments"
             require_command terraform
@@ -156,7 +168,10 @@ main() {
         [[ "$(id -u)" == 0 ]] || die "Steps 1 and 2 require root on the owning Proxmox node"
     fi
 
-    if (( start <= 1 )); then step_terraform; fi
+    if (( start <= 1 )); then
+        require_command pveum
+        step_terraform
+    fi
     if (( start <= 2 )); then step_wait; fi
     if (( start <= 3 )); then step_inventory; fi
     step_ansible

@@ -23,4 +23,15 @@ locals {
   }
 
   nodes = merge(local.masters, local.workers)
+
+  # Consumed by the host-side ACL preflight through terraform console.
+  # This is deliberately not an output and contains no credentials or secrets.
+  proxmox_access = {
+    token_id         = var.proxmox_api_token_id
+    node             = var.proxmox_node
+    template_storage = split(":", var.lxc_template)[0]
+    disk_storage     = var.storage_pool
+    bridge           = var.network_bridge
+    vm_ids           = [for node in values(local.nodes) : node.vm_id]
+  }
 }

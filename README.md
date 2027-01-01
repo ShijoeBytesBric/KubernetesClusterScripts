@@ -6,7 +6,8 @@ Provision a small, single-control-plane Kubernetes homelab using Terraform, Prox
 
 ```mermaid
 flowchart TD
-    A[Master and worker specifications] --> B[Common LXC resource]
+    A[Master and worker specifications] --> P[API token ACL preflight]
+    P --> B[Common LXC resource]
     B --> C[terraform_data per container]
     C --> D[Reconcile LXC settings and start]
     D --> E[SSH readiness]
@@ -24,6 +25,7 @@ Terraform owns container creation and resource sizing. The host-side Python scri
 | `k8s-proxmox/terraform/locals.tf` | Role-specific node specifications and common node map |
 | `k8s-proxmox/terraform/main.tf` | Shared Proxmox container resource |
 | `k8s-proxmox/terraform/provisioning.tf` | Per-container patch lifecycle |
+| `k8s-proxmox/scripts/bootstrap_access.py` | Preview, reconcile and verify token ACLs |
 | `k8s-proxmox/scripts/patch_lxc.py` | Idempotent LXC patch and start |
 | `k8s-proxmox/scripts/inventory.py` | Convert Terraform outputs to inventory |
 | `k8s-proxmox/ansible/` | Common, master, and worker roles |
@@ -33,7 +35,7 @@ Terraform owns container creation and resource sizing. The host-side Python scri
 ## Requirements
 
 - Run infrastructure provisioning **as root on the Proxmox node that owns the containers**. The patch uses local `pct` and `/etc/pve/lxc`; it is not a remote API operation. This project targets one Proxmox host, one Kubernetes control plane and at least one worker; it does not implement HA or automatic Kubernetes node removal.
-- Terraform >= 1.4, Python >= 3.11, SSH, and a Proxmox API token with the required LXC permissions.
+- Terraform >= 1.4, Python >= 3.11, SSH, and an existing Proxmox API token (privilege separation enabled). Access to the local `pveum` CLI is required for the permission preflight.
 - An Ubuntu LXC template supported by Docker's apt repository (Ubuntu 24.04 LTS recommended). Select an actual template installed on your host. The previous Terraform default is retained for migration compatibility; set `lxc_template` explicitly for new clusters. Ensure the host has `overlay` and `br_netfilter` kernel modules loaded and suitable swap/cgroup settings.
 - Network access from the guests to package repositories and container registries.
 
@@ -47,12 +49,21 @@ From the repository root:
 cd k8s-proxmox
 cp terraform/terraform.tfvars.example terraform/terraform.tfvars
 # Edit the API endpoint/token, actual template, network, sizing and credentials.
+# Reserve unused VM IDs for the cluster; don't reuse IDs owned by other guests.
 
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ansible-galaxy collection install -r ansible/requirements.yml
 ```
+
+For a new token, create it once on the owning Proxmox host:
+
+```bash
+pveum user token add root@pam terraform --privsep 1
+```
+
+Store the returned token ID and secret in `terraform/terraform.tfvars`. The secret is displayed only on creation; if your token already exists, keep it and do not regenerate it. The deployment script configures the required ACLs, not the token secret or its owner's permissions.
 
 The script defaults to `~/.ssh/k8s_proxmox` for the SSH private key. Set its matching public key in Terraform's `ssh_public_key`; password-only login is not supported by the deployment script. Override the private key or virtual environment if needed:
 
@@ -68,11 +79,34 @@ Keep credentials, local state and generated inventory private. Terraform may sto
 ./deploy.sh
 ```
 
-Review the Terraform plan before approving. The script initializes Terraform without upgrading the selected provider on every run.
+The script initializes Terraform without upgrading the selected provider on every run, checks the API token's effective ACLs using the local Proxmox CLI, and previews any missing permissions. Review the exact paths, role privileges, and token ID, then type `yes` to approve ACL changes. If the required permissions already exist, no ACL changes or extra confirmation are needed. It verifies access again before running Terraform apply; review the Terraform plan separately before approving infrastructure changes.
+
+### Proxmox access preflight
+
+The ACL helper evaluates the same Terraform locals and variables used to create containers. It does not parse HCL itself, store the API token secret, generate credentials, modify the owning user's ACLs, or disable privilege separation. It reconciles the following roles:
+
+| ACL path | Role | Purpose |
+| --- | --- | --- |
+| `/` | `TerraformPrivilegedLXC` | Custom role containing only `Sys.Modify`, required for privileged LXC creation |
+| `/vms/<configured-id>` | `PVEVMAdmin` | Manage the specific cluster VM IDs |
+| `/storage/<template-storage>`, `/storage/<disk-storage>` | `PVEDatastoreUser` | Read and allocate space on the configured storage |
+| `/nodes/<configured-node>` | `PVEAuditor` | Read node information |
+| `/sdn/zones/localnetwork/<configured-bridge>` | `PVESDNUser` | Use the configured ordinary Linux bridge |
+
+All newly granted ACLs use `propagate=0`. The builtin roles include additional privileges beyond the minimum checks but are scoped to the named resources. **`Sys.Modify` at `/` is a powerful datacenter permission**, even without inheritance. Only use this bootstrap for a trusted homelab token; the script will not assign Administrator or escalate the owning user. This workflow supports an existing local Linux bridge (for example `vmbr0`), not a custom SDN zone or VLAN-tagged interface.
+
+Missing ACLs require interactive approval; the script fails closed on missing owner permissions, explicit NoAccess, ineffective existing ACLs, incompatible roles, expired tokens, or post-change verification failures. For a read-only preview:
+
+```bash
+./deploy.sh --check-access
+```
+
+ACL grants are intentionally not deleted by `--destroy` or worker scale-down: the token may be in use by other automation. Review and remove stale token ACLs in Datacenter → Permissions if IDs or resources are repurposed, and revoke the token once it is no longer needed. No secret is stored in the preflight configuration.
 
 | Command | Purpose |
 | --- | --- |
-| `./deploy.sh --from-step 1` | Provision containers, patch, wait, regenerate inventory and configure |
+| `./deploy.sh --check-access` | Preview missing API token ACLs without changing them |
+| `./deploy.sh --from-step 1` | Check/approve API access, provision containers, patch, wait, regenerate inventory and configure |
 | `./deploy.sh --from-step 2` | Reconcile/start existing containers and wait for SSH, then continue |
 | `./deploy.sh --from-step 3` or `./deploy.sh --ansible` | Regenerate inventory from state and configure the reachable nodes |
 | `./deploy.sh --from-step 4` | Use existing inventory to configure/verify Kubernetes |
@@ -131,6 +165,7 @@ terraform -chdir=terraform validate
 (cd ansible && ../.venv/bin/ansible-playbook --syntax-check -i ../tests/hosts.ini site.yml)
 ```
 
+- On HTTP 403, run `./deploy.sh --check-access` and `pveum user token permissions <user@realm> <token-name>` on the Proxmox host. Never paste token secrets or state into issue reports. An API may also have root-user-only restrictions; the access check does not bypass them.
 - On patch or startup failure, inspect `pct status <id>` and the container config on its owning node. A failed patch does not silently proceed.
 - On SSH failure, confirm the key and guest IP. After intentionally recreating a container, verify its new host key through the Proxmox console before removing an outdated entry: `ssh-keygen -f ansible/inventory/known_hosts -R <ip>`.
 - Ansible reports the expected nodes' actual Ready condition, checks CoreDNS, kube-proxy and Calico rollout status, and prints nodes/pods. Investigate an unhealthy rollout rather than suppressing errors.
@@ -138,6 +173,9 @@ terraform -chdir=terraform validate
 
 ## Reference
 
+- [Proxmox user management and API tokens](https://github.com/proxmox/pve-docs/blob/master/pveum.adoc)
+- [Proxmox privileged-container permissions](https://lists.proxmox.com/pipermail/pve-devel/2025-July/073993.html)
+- [Terraform console](https://developer.hashicorp.com/terraform/cli/commands/console)
 - [Terraform for_each](https://developer.hashicorp.com/terraform/language/meta-arguments/for_each)
 - [Terraform terraform_data](https://developer.hashicorp.com/terraform/language/resources/terraform-data)
 - [Terraform lifecycle](https://developer.hashicorp.com/terraform/language/meta-arguments/lifecycle)

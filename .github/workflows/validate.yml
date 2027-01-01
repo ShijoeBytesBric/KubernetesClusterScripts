@@ -31,6 +31,24 @@ jobs:
           terraform -chdir=terraform fmt -check -diff
           terraform -chdir=terraform init -backend=false -input=false
           terraform -chdir=terraform validate
+      - name: Verify access configuration can be evaluated before provisioning
+        run: |
+          cp terraform/terraform.tfvars.example terraform/terraform.tfvars
+          python - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from bootstrap_access import load_config, required_grants
+          config = load_config(Path("terraform").resolve())
+          assert config["token_id"] == "root@pam!terraform"
+          assert set(config["vm_ids"]) == {200, 210, 211}
+          assert {grant.path for grant in required_grants(config)} == {
+              "/", "/vms/200", "/vms/210", "/vms/211",
+              "/storage/local", "/storage/local-lvm", "/nodes/pve",
+              "/sdn/zones/localnetwork/vmbr0",
+          }
+          assert set(config) == {"token_id", "node", "template_storage", "disk_storage", "bridge", "vm_ids"}
+          PY
       - name: Validate Ansible
         run: |
           python -m venv .venv
