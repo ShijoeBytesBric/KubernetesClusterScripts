@@ -1,0 +1,40 @@
+name: Validate Kubernetes automation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: k8s-proxmox
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+      - name: Test host-side scripts
+        run: |
+          bash -n deploy.sh
+          python -m unittest discover -s tests -v
+      - name: Validate Terraform
+        run: |
+          terraform -chdir=terraform fmt -check -diff
+          terraform -chdir=terraform init -backend=false -input=false
+          terraform -chdir=terraform validate
+      - name: Validate Ansible
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r requirements.txt
+          .venv/bin/ansible-galaxy collection install -r ansible/requirements.yml
+          cd ansible
+          ../.venv/bin/ansible-playbook --syntax-check -i ../tests/hosts.ini site.yml

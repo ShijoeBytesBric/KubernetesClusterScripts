@@ -1,0 +1,10 @@
+- name: Restart containerd
+  ansible.builtin.systemd:
+    name: containerd
+    state: restarted
+
+- name: Restart configured kubelet
+  ansible.builtin.systemd:
+    name: kubelet
+    state: restarted
+  when: kubelet_bootstrapped.stat.exists

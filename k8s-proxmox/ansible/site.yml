@@ -3,9 +3,8 @@
   roles: [common]
   tags: [common, bootstrap]
 
-- name: Configure Kubernetes master
+- name: Configure Kubernetes control plane
   hosts: masters
-  serial: 1
   roles: [master]
   tags: [master, control-plane]
 
@@ -15,34 +14,50 @@
   tags: [worker]
 
 - name: Verify cluster health
-  hosts: "{{ groups['masters'][0] }}"
+  hosts: masters
   tags: [verify]
+  environment:
+    KUBECONFIG: /root/.kube/config
   tasks:
-    - name: Wait for all nodes to be Ready
-      shell: kubectl get nodes --no-headers | grep -v Ready | wc -l
-      environment:
-        KUBECONFIG: /root/.kube/config
-      register: not_ready
-      retries: 40
-      delay: 15
-      until: not_ready.stdout == "0"
+    - name: Wait for every expected node to be Ready
+      ansible.builtin.command:
+        argv: "{{ ['kubectl', 'wait', '--for=condition=Ready', '--timeout=60s'] + (groups['k8s_cluster'] | map('regex_replace', '^', 'node/') | list) }}"
+      register: ready_nodes
+      changed_when: false
+      retries: 10
+      delay: 10
+      until: ready_nodes.rc == 0
 
-    - name: Show node status
-      shell: kubectl get nodes -o wide
-      environment:
-        KUBECONFIG: /root/.kube/config
+    - name: Wait for CoreDNS rollout
+      ansible.builtin.command: kubectl rollout status deployment/coredns -n kube-system --timeout=300s
+      changed_when: false
+
+    - name: Wait for kube-proxy rollout
+      ansible.builtin.command: kubectl rollout status daemonset/kube-proxy -n kube-system --timeout=300s
+      changed_when: false
+
+    - name: Wait for Calico node rollout
+      ansible.builtin.command: kubectl rollout status daemonset/calico-node -n calico-system --timeout=300s
+      changed_when: false
+      register: calico_status
+      retries: 5
+      delay: 10
+      until: calico_status.rc == 0
+
+    - name: Show nodes
+      ansible.builtin.command: kubectl get nodes -o wide
       register: nodes
+      changed_when: false
 
     - name: Print nodes
-      debug:
+      ansible.builtin.debug:
         msg: "{{ nodes.stdout_lines }}"
 
     - name: Show all pods
-      shell: kubectl get pods -A
-      environment:
-        KUBECONFIG: /root/.kube/config
+      ansible.builtin.command: kubectl get pods -A
       register: pods
+      changed_when: false
 
     - name: Print pods
-      debug:
+      ansible.builtin.debug:
         msg: "{{ pods.stdout_lines }}"

@@ -1,10 +1,24 @@
-# terraform/outputs.tf
+# Keep the existing output contract for inventory generation and other consumers.
 output "master_nodes" {
-  value = { for k, v in local.masters : k => { ip = v.ip, hostname = v.hostname, vm_id = v.vm_id } }
+  value = {
+    for name, node in local.masters : name => {
+      ip       = node.ip
+      hostname = name
+      vm_id    = node.vm_id
+    }
+  }
 }
+
 output "worker_nodes" {
-  value = { for k, v in local.workers : k => { ip = v.ip, hostname = v.hostname, vm_id = v.vm_id } }
+  value = {
+    for name, node in local.workers : name => {
+      ip       = node.ip
+      hostname = name
+      vm_id    = node.vm_id
+    }
+  }
 }
+
 output "primary_master_ip" {
-  value = "${var.master_ip_base}.${var.master_ip_start}"
+  value = local.masters["k8s-master-0"].ip
 }

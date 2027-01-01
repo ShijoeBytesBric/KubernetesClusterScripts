@@ -1,21 +1,23 @@
-- name: Check if already joined
-  stat:
+- name: Check if worker already joined
+  ansible.builtin.stat:
     path: /etc/kubernetes/kubelet.conf
   register: already_joined
 
-- name: Get join command from master
-  slurp:
-    src: /joincluster.sh
-  delegate_to: "{{ groups['masters'][0] }}"
-  register: join_script
+- name: Join a new worker
   when: not already_joined.stat.exists
+  no_log: true
+  block:
+    - name: Generate a short-lived join command on the control plane
+      ansible.builtin.command: kubeadm token create --ttl 15m --print-join-command
+      delegate_to: "{{ groups['masters'][0] }}"
+      register: worker_join
 
-- name: Execute join command
-  shell: "{{ join_script.content | b64decode | trim }} --ignore-preflight-errors=SystemVerification"
-  when: not already_joined.stat.exists
+    - name: Join Kubernetes cluster
+      ansible.builtin.command:
+        argv: "{{ worker_join.stdout.split() + ['--ignore-preflight-errors=SystemVerification'] }}"
 
 - name: Ensure kubelet is running
-  systemd:
+  ansible.builtin.systemd:
     name: kubelet
     state: started
-    enabled: yes
+    enabled: true
