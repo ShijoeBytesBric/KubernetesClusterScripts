@@ -1,0 +1,88 @@
+---
+- name: Test Kubernetes apt source recovery without package updates
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    k8s_version: "1.37"
+    k8s_apt_source_path: "{{ test_dir.path }}/kubernetes.list"
+    desired_source: "deb [signed-by=/etc/apt/keyrings/kubernetes-1.37.asc] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /"
+  tasks:
+    - name: Create isolated fixture directory
+      ansible.builtin.tempfile:
+        state: directory
+      register: test_dir
+
+    - name: Exercise source reconciliation
+      block:
+        - name: Handle missing source on a fresh node
+          ansible.builtin.include_role:
+            name: common
+            tasks_from: prepare_kubernetes_repository
+
+        - name: Check that fresh node remains unchanged
+          ansible.builtin.stat:
+            path: "{{ k8s_apt_source_path }}"
+          register: fresh_source
+
+        - name: Assert fresh source is missing
+          ansible.builtin.assert:
+            that: not fresh_source.stat.exists
+
+        - name: Simulate the source left behind by failed package installation
+          ansible.builtin.copy:
+            dest: "{{ k8s_apt_source_path }}"
+            content: "deb [signed-by=/etc/apt/keyrings/kubernetes-1.31.asc] https://pkgs.k8s.io/core:/stable:/v1.31/deb/ /\n"
+            mode: "0644"
+
+        - name: Create an unrelated source file
+          ansible.builtin.copy:
+            dest: "{{ test_dir.path }}/other.list"
+            content: "# Unrelated source\n"
+            mode: "0644"
+
+        - name: Reconcile obsolete source
+          ansible.builtin.include_role:
+            name: common
+            tasks_from: prepare_kubernetes_repository
+
+        - name: Check old source is gone
+          ansible.builtin.stat:
+            path: "{{ k8s_apt_source_path }}"
+          register: old_source
+
+        - name: Check other repository is untouched
+          ansible.builtin.slurp:
+            src: "{{ test_dir.path }}/other.list"
+          register: other_source
+
+        - name: Assert only the obsolete source was removed
+          ansible.builtin.assert:
+            that:
+              - not old_source.stat.exists
+              - (other_source.content | b64decode | trim) == '# Unrelated source'
+
+        - name: Create the desired repository source
+          ansible.builtin.copy:
+            dest: "{{ k8s_apt_source_path }}"
+            content: "{{ desired_source }}\n"
+            mode: "0644"
+
+        - name: Reconcile the correct source on a subsequent run
+          ansible.builtin.include_role:
+            name: common
+            tasks_from: prepare_kubernetes_repository
+
+        - name: Read the preserved source
+          ansible.builtin.slurp:
+            src: "{{ k8s_apt_source_path }}"
+          register: preserved_source
+
+        - name: Assert the correct source was preserved
+          ansible.builtin.assert:
+            that: (preserved_source.content | b64decode | trim) == desired_source
+      always:
+        - name: Remove temporary test files
+          ansible.builtin.file:
+            path: "{{ test_dir.path }}"
+            state: absent

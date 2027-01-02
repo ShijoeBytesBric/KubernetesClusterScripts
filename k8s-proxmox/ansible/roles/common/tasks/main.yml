@@ -5,6 +5,29 @@
       - ansible_architecture in ["x86_64", "aarch64"]
     fail_msg: "Use an Ubuntu amd64 or arm64 LXC template supported by Docker."
 
+- name: Check whether kubelet is already configured
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: kubelet_bootstrapped
+
+# A deployment is not a cluster-upgrade workflow. Stop before changing the
+# source or held packages on a node already bootstrapped with another minor.
+- name: Check installed kubeadm on configured nodes
+  ansible.builtin.command: kubeadm version -o short
+  register: existing_kubeadm
+  changed_when: false
+  when: kubelet_bootstrapped.stat.exists
+
+- name: Refuse an implicit Kubernetes minor version upgrade
+  ansible.builtin.assert:
+    that:
+      - existing_kubeadm.stdout.startswith('v' ~ k8s_version ~ '.')
+    fail_msg: "This node is configured for a different Kubernetes minor. Use a supported kubeadm upgrade procedure instead."
+  when: kubelet_bootstrapped.stat.exists
+
+- name: Prepare the Kubernetes apt source before any cache refresh
+  ansible.builtin.import_tasks: prepare_kubernetes_repository.yml
+
 - name: Install system prerequisites
   ansible.builtin.apt:
     name:
@@ -86,15 +109,14 @@
 
 - name: Install Kubernetes repository key
   ansible.builtin.get_url:
-    url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/Release.key"
-    dest: "/etc/apt/keyrings/kubernetes-{{ k8s_version }}.asc"
+    url: "{{ k8s_apt_repo_url }}/Release.key"
+    dest: "{{ k8s_apt_keyring }}"
     mode: "0644"
 
 - name: Configure Kubernetes apt repository
   ansible.builtin.copy:
-    dest: /etc/apt/sources.list.d/kubernetes.list
-    content: |
-      deb [signed-by=/etc/apt/keyrings/kubernetes-{{ k8s_version }}.asc] https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/ /
+    dest: "{{ k8s_apt_source_path }}"
+    content: "{{ k8s_apt_source_line }}\n"
     mode: "0644"
 
 - name: Install Kubernetes packages
@@ -106,6 +128,21 @@
     state: present
     update_cache: true
 
+- name: Read installed Kubernetes package versions
+  ansible.builtin.package_facts:
+    manager: apt
+
+- name: Verify all Kubernetes packages match the configured minor
+  ansible.builtin.assert:
+    that:
+      - item in ansible_facts.packages
+      - ansible_facts.packages[item][0].version.startswith(k8s_version ~ '.')
+    fail_msg: "Installed {{ item }} does not match Kubernetes {{ k8s_version }}. Do not initialize or implicitly upgrade this node."
+  loop:
+    - kubelet
+    - kubeadm
+    - kubectl
+
 - name: Hold Kubernetes packages
   ansible.builtin.dpkg_selections:
     name: "{{ item }}"
@@ -114,11 +151,6 @@
     - kubelet
     - kubeadm
     - kubectl
-
-- name: Check whether kubelet is already configured
-  ansible.builtin.stat:
-    path: /etc/kubernetes/kubelet.conf
-  register: kubelet_bootstrapped
 
 # Do not call swapoff in a container; the Proxmox host owns the shared kernel.
 - name: Configure kubelet swap behavior for LXC

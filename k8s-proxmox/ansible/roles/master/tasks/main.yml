@@ -3,14 +3,22 @@
     path: /etc/kubernetes/admin.conf
   register: kubeadm_init_done
 
-- name: Pull kubeadm images
-  ansible.builtin.command: kubeadm config images pull
+- name: Read installed kubeadm version
+  ansible.builtin.command: kubeadm version -o short
+  register: kubeadm_release
+  changed_when: false
+  when: not kubeadm_init_done.stat.exists
+
+- name: Pull kubeadm images for the installed version
+  ansible.builtin.command:
+    argv: [kubeadm, config, images, pull, "--kubernetes-version={{ kubeadm_release.stdout }}"]
   when: not kubeadm_init_done.stat.exists
 
 - name: Initialize cluster
   ansible.builtin.shell: |
     set -o pipefail
     kubeadm init \
+      --kubernetes-version={{ kubeadm_release.stdout | quote }} \
       --pod-network-cidr={{ pod_network_cidr | quote }} \
       --ignore-preflight-errors=SystemVerification \
       2>&1 | tee /var/log/kubeadm-init.log
@@ -35,6 +43,19 @@
   environment:
     KUBECONFIG: /root/.kube/config
   block:
+    # Newer Calico releases publish CRDs separately from the operator.
+    # Retain the v1 CRD layout used by the existing project.
+    - name: Deploy Calico custom resource definitions
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - apply
+          - --server-side
+          - -f
+          - "https://raw.githubusercontent.com/projectcalico/calico/v{{ calico_version }}/manifests/v1_crd_projectcalico_org.yaml"
+      register: calico_crds
+      changed_when: "'created' in calico_crds.stdout or 'configured' in calico_crds.stdout or 'serverside-applied' in calico_crds.stdout"
+
     - name: Deploy Calico operator
       ansible.builtin.command:
         argv:

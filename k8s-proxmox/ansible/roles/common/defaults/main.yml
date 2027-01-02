@@ -1,0 +1,5 @@
+# Derived from the selected Kubernetes minor; the project owns this source file.
+k8s_apt_repo_url: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb"
+k8s_apt_keyring: "/etc/apt/keyrings/kubernetes-{{ k8s_version }}.asc"
+k8s_apt_source_path: /etc/apt/sources.list.d/kubernetes.list
+k8s_apt_source_line: "deb [signed-by={{ k8s_apt_keyring }}] {{ k8s_apt_repo_url }}/ /"

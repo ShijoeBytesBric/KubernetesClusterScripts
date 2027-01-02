@@ -119,7 +119,7 @@ Terraform deliberately ignores subsequent changes to the `started` field: the pa
 ### Configuration
 
 - **Infrastructure:** `terraform/terraform.tfvars` — one control plane, worker count, node IDs/IPs, CPU, memory and disk.
-- **Kubernetes:** `ansible/group_vars/all.yml` — Kubernetes minor version, pod CIDR, Calico version and containerd configuration path. The existing Kubernetes/Calico versions are preserved for this refactor; review their support and compatibility before a fresh deployment. Changing a version variable does not upgrade an existing cluster or held Kubernetes packages.
+- **Kubernetes:** `ansible/group_vars/all.yml` — Kubernetes minor version, pod CIDR, Calico version and containerd configuration path. New deployments use the Kubernetes 1.37 minor series and Calico 3.33.1, a tested combination in the Calico compatibility matrix. Kubernetes packages are installed from the matching signed repository, checked against the selected minor, and held; kubeadm uses its installed patch version to select control-plane images. The playbook rejects an implicit minor-version upgrade of an already configured node. Existing clusters require a deliberate kubeadm and Calico upgrade workflow.
 - **Scaling down:** remove/decommission the Kubernetes Node object deliberately before reducing the Terraform worker count.
 
 ## Migration from the previous Terraform layout
@@ -169,6 +169,7 @@ terraform -chdir=terraform validate
 - On patch or startup failure, inspect `pct status <id>` and the container config on its owning node. A failed patch does not silently proceed.
 - On SSH failure, confirm the key and guest IP. After intentionally recreating a container, verify its new host key through the Proxmox console before removing an outdated entry: `ssh-keygen -f ansible/inventory/known_hosts -R <ip>`.
 - Ansible reports the expected nodes' actual Ready condition, checks CoreDNS, kube-proxy and Calico rollout status, and prints nodes/pods. Investigate an unhealthy rollout rather than suppressing errors.
+- If APT rejects the retired 1.31 repository with `Signature Packet v3`, update the PR branch and rerun `./deploy.sh --ansible` after provisioning. The common role removes the stale project-managed Kubernetes source before the first APT cache refresh and recreates it with the supported version and its own keyring. APT signature validation remains enabled; an upstream signature failure still stops deployment. No container recreation is needed for this package-installation failure.
 - For a partial failed `kubeadm init` or join, diagnose the failure before rerunning. Never automatically reset a working node.
 
 ## Reference

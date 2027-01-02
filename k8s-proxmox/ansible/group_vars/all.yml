@@ -1,6 +1,6 @@
 # Kubernetes versions belong to Ansible, not the infrastructure layer.
-k8s_version: "1.31"
+k8s_version: "1.37"
 pod_network_cidr: "10.244.0.0/16"
-calico_version: "3.28.2"
+calico_version: "3.33.1"
 containerd_config_path: /etc/containerd/config.toml
 ansible_python_interpreter: /usr/bin/python3

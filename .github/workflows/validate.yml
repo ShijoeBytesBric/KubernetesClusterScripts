@@ -57,3 +57,22 @@ jobs:
           .venv/bin/ansible-galaxy collection install -r ansible/requirements.yml
           cd ansible
           ../.venv/bin/ansible-playbook --syntax-check -i ../tests/hosts.ini site.yml
+          ANSIBLE_ROLES_PATH="$PWD/roles" ../.venv/bin/ansible-playbook -i localhost, ../tests/test_kubernetes_repository.yml
+      - name: Verify the configured Kubernetes apt repository signature
+        run: |
+          # Use an isolated source and package index. Do not install packages
+          # or change the runner's system apt configuration.
+          minor="$(.venv/bin/python -c 'import yaml; print(yaml.safe_load(open("ansible/group_vars/all.yml"))["k8s_version"])')"
+          repo="https://pkgs.k8s.io/core:/stable:/v${minor}/deb"
+          work="$(mktemp -d)"
+          trap 'sudo rm -rf -- "$work"' EXIT
+          chmod 755 "$work"
+          mkdir -p "$work/lists"
+          curl --fail --silent --show-error --location "$repo/Release.key" --output "$work/kubernetes.asc"
+          chmod 644 "$work/kubernetes.asc"
+          printf 'deb [signed-by=%s] %s/ /\n' "$work/kubernetes.asc" "$repo" > "$work/kubernetes.list"
+          sudo apt-get update \
+            -o "Dir::Etc::sourcelist=$work/kubernetes.list" \
+            -o "Dir::Etc::sourceparts=-" \
+            -o "Dir::State::lists=$work/lists" \
+            -o "APT::Update::Error-Mode=any"
