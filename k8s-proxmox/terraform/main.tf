@@ -1,39 +1,5 @@
-terraform {
-  required_providers {
-    proxmox = {
-      source  = "bpg/proxmox"
-      version = "~> 0.66"
-    }
-  }
-}
-
-provider "proxmox" {
-  endpoint  = var.proxmox_api_url
-  api_token = "${var.proxmox_api_token_id}=${var.proxmox_api_token_secret}"
-  insecure  = true
-}
-
-locals {
-  masters = {
-    for i in range(var.master_count) :
-    "k8s-master-${i}" => {
-      vm_id    = var.master_id_start + i
-      ip       = "${var.master_ip_base}.${var.master_ip_start + i}"
-      hostname = "k8s-master-${i}"
-    }
-  }
-  workers = {
-    for i in range(var.worker_count) :
-    "k8s-worker-${i}" => {
-      vm_id    = var.worker_id_start + i
-      ip       = "${var.worker_ip_base}.${var.worker_ip_start + i}"
-      hostname = "k8s-worker-${i}"
-    }
-  }
-}
-
-resource "proxmox_virtual_environment_container" "master" {
-  for_each     = local.masters
+resource "proxmox_virtual_environment_container" "node" {
+  for_each     = local.nodes
   node_name    = var.proxmox_node
   vm_id        = each.value.vm_id
   unprivileged = false
@@ -44,7 +10,7 @@ resource "proxmox_virtual_environment_container" "master" {
   }
 
   initialization {
-    hostname = each.value.hostname
+    hostname = each.key
     ip_config {
       ipv4 {
         address = "${each.value.ip}/${var.network_cidr_prefix}"
@@ -52,7 +18,7 @@ resource "proxmox_virtual_environment_container" "master" {
       }
     }
     dns {
-      server = var.dns_server
+      servers = [var.dns_server]
     }
     user_account {
       password = var.root_password
@@ -61,16 +27,16 @@ resource "proxmox_virtual_environment_container" "master" {
   }
 
   cpu {
-    cores = var.master_cores
+    cores = each.value.cores
   }
 
   memory {
-    dedicated = var.master_memory
+    dedicated = each.value.memory
   }
 
   disk {
     datastore_id = var.storage_pool
-    size         = var.master_disk_size
+    size         = each.value.disk_size
   }
 
   network_interface {
@@ -82,107 +48,30 @@ resource "proxmox_virtual_environment_container" "master" {
     nesting = false
   }
 
+  # The patch script starts the container only after its LXC config is ready.
   started = false
-}
 
-resource "proxmox_virtual_environment_container" "worker" {
-  for_each     = local.workers
-  node_name    = var.proxmox_node
-  vm_id        = each.value.vm_id
-  unprivileged = false
+  lifecycle {
+    ignore_changes = [started]
 
-  operating_system {
-    template_file_id = var.lxc_template
-    type             = "ubuntu"
-  }
-
-  initialization {
-    hostname = each.value.hostname
-    ip_config {
-      ipv4 {
-        address = "${each.value.ip}/${var.network_cidr_prefix}"
-        gateway = var.network_gateway
-      }
+    precondition {
+      condition     = length(distinct([for node in local.nodes : node.vm_id])) == length(local.nodes)
+      error_message = "Container IDs must be unique across masters and workers."
     }
-    dns {
-      server = var.dns_server
+
+    precondition {
+      condition     = each.value.vm_id >= 100 && floor(each.value.vm_id) == each.value.vm_id
+      error_message = "Container IDs must be integers of at least 100."
     }
-    user_account {
-      password = var.root_password
-      keys     = var.ssh_public_key != "" ? [var.ssh_public_key] : []
+
+    precondition {
+      condition     = can(cidrhost("${each.value.ip}/${var.network_cidr_prefix}", 0))
+      error_message = "Each container must have a valid IPv4 address and network prefix."
     }
-  }
 
-  cpu {
-    cores = var.worker_cores
-  }
-
-  memory {
-    dedicated = var.worker_memory
-  }
-
-  disk {
-    datastore_id = var.storage_pool
-    size         = var.worker_disk_size
-  }
-
-  network_interface {
-    name   = "eth0"
-    bridge = var.network_bridge
-  }
-
-  features {
-    nesting = false
-  }
-
-  started = false
-}
-
-# Triggers = container ID means this re-runs every time a container is recreated
-resource "null_resource" "patch_master_lxc_config" {
-  for_each   = local.masters
-  depends_on = [proxmox_virtual_environment_container.master]
-
-  triggers = {
-    container_id = proxmox_virtual_environment_container.master[each.key].id
-  }
-
-  provisioner "local-exec" {
-    command = <<-EOT
-      pct stop ${each.value.vm_id} || true
-      sleep 2
-      sed -i '/^lxc\./d' /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.apparmor.profile: unconfined' >> /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.cap.drop:'                    >> /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.cgroup2.devices.allow: a'     >> /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.mount.auto: proc:rw sys:rw cgroup:rw' >> /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.mount.entry: /dev/kmsg dev/kmsg none bind,create=file' >> /etc/pve/lxc/${each.value.vm_id}.conf
-      pct start ${each.value.vm_id}
-      sleep 15
-    EOT
-  }
-}
-
-resource "null_resource" "patch_worker_lxc_config" {
-  for_each   = local.workers
-  depends_on = [proxmox_virtual_environment_container.worker]
-
-  triggers = {
-    container_id = proxmox_virtual_environment_container.worker[each.key].id
-  }
-
-  provisioner "local-exec" {
-    command = <<-EOT
-      pct stop ${each.value.vm_id} || true
-      sleep 2
-      sed -i '/^lxc\./d' /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.apparmor.profile: unconfined' >> /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.cap.drop:'                    >> /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.cgroup2.devices.allow: a'     >> /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.mount.auto: proc:rw sys:rw cgroup:rw' >> /etc/pve/lxc/${each.value.vm_id}.conf
-      echo 'lxc.mount.entry: /dev/kmsg dev/kmsg none bind,create=file' >> /etc/pve/lxc/${each.value.vm_id}.conf
-      pct start ${each.value.vm_id}
-      sleep 15
-    EOT
+    precondition {
+      condition     = length(distinct([for node in local.nodes : node.ip])) == length(local.nodes)
+      error_message = "Container IPs must be unique across masters and workers."
+    }
   }
 }

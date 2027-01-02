@@ -1,0 +1,2 @@
+# Ansible controller dependency; collections are listed in ansible/requirements.yml.
+ansible-core>=2.19,<2.20

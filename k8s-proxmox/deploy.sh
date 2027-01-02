@@ -1,225 +1,181 @@
 #!/usr/bin/env bash
-# deploy.sh — Kubernetes on Proxmox LXC
-# Usage:
-#   ./deploy.sh              # full deploy
-#   ./deploy.sh --destroy    # tear down
-#   ./deploy.sh --ansible    # ansible only (containers already up)
-#   ./deploy.sh --from-step N  # resume from step N (1-4)
-
+# Kubernetes on Proxmox LXC. Run on the Proxmox node owning the containers.
 set -euo pipefail
 
-# ── Config ────────────────────────────────────────────────────────────────────
-TERRAFORM_DIR="$HOME/k8s-proxmox/terraform"
-ANSIBLE_DIR="$HOME/k8s-proxmox/ansible"
-SSH_KEY="$HOME/.ssh/k8s_proxmox"
-KNOWN_HOSTS="$HOME/.ssh/known_hosts"
-VENV="$HOME/ansible-venv/bin/activate"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TERRAFORM_DIR="$ROOT/terraform"
+ANSIBLE_DIR="$ROOT/ansible"
+SCRIPTS_DIR="$ROOT/scripts"
+SSH_KEY="${SSH_KEY:-$HOME/.ssh/k8s_proxmox}"
+VENV="${ANSIBLE_VENV:-$ROOT/.venv}"
+INVENTORY="$ANSIBLE_DIR/inventory/hosts.ini"
+KNOWN_HOSTS="$ANSIBLE_DIR/inventory/known_hosts"
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
 banner() {
-  echo ""
-  echo "══════════════════════════════════════════"
-  echo "  $1"
-  echo "══════════════════════════════════════════"
+    printf '\n== %s ==\n' "$1"
 }
 
-get_ips() {
-  cd "$TERRAFORM_DIR"
-  terraform output -json | python3 -c "
-import json, sys
-data = json.load(sys.stdin)
-for v in data.get('master_nodes',{}).get('value',{}).values(): print(v['ip'])
-for v in data.get('worker_nodes',{}).get('value',{}).values(): print(v['ip'])
-"
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
 }
 
-get_vm_ids() {
-  cd "$TERRAFORM_DIR"
-  terraform output -json | python3 -c "
-import json, sys
-data = json.load(sys.stdin)
-for k,v in data.get('master_nodes',{}).get('value',{}).items(): print(v['vm_id'], k)
-for k,v in data.get('worker_nodes',{}).get('value',{}).items(): print(v['vm_id'], k)
-"
+require_command() {
+    command -v "$1" >/dev/null || die "Required command not found: $1"
 }
 
-clear_known_hosts() {
-  banner "Clearing stale SSH known_hosts"
-  for ip in $(get_ips); do
-    ssh-keygen -f "$KNOWN_HOSTS" -R "$ip" 2>/dev/null || true
-    echo "  Cleared: $ip"
-  done
+tf() {
+    terraform -chdir="$TERRAFORM_DIR" "$@"
+}
+
+get_nodes() {
+    tf output -json | python3 "$SCRIPTS_DIR/inventory.py" nodes
+}
+
+prepare_ssh() {
+    [[ -r "$SSH_KEY" ]] || die "SSH private key not found: $SSH_KEY"
+    mkdir -p "$(dirname "$KNOWN_HOSTS")"
+    touch "$KNOWN_HOSTS"
+    chmod 600 "$KNOWN_HOSTS"
 }
 
 wait_for_ssh() {
-  local ip=$1
-  local timeout=180
-  local elapsed=0
-  printf "  Waiting for SSH on %s ." "$ip"
-  while ! ssh -i "$SSH_KEY" \
-      -o StrictHostKeyChecking=no \
-      -o ConnectTimeout=3 \
-      -o BatchMode=yes \
-      root@"$ip" true 2>/dev/null; do
-    sleep 5
-    elapsed=$((elapsed + 5))
-    printf "."
-    if [ $elapsed -ge $timeout ]; then
-      echo " TIMEOUT"
-      echo "ERROR: $ip never became reachable. Check: pct status <id>"
-      exit 1
-    fi
-  done
-  echo " UP"
+    local ip=$1 deadline=$((SECONDS + 180))
+    printf 'Waiting for SSH on %s' "$ip"
+    until ssh -i "$SSH_KEY" \
+        -o "UserKnownHostsFile=$KNOWN_HOSTS" \
+        -o StrictHostKeyChecking=accept-new \
+        -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=3 \
+        "root@$ip" true 2>/dev/null; do
+        if (( SECONDS >= deadline )); then
+            printf '\n'
+            die "SSH timeout for $ip. Check container state, key, and inventory/known_hosts."
+        fi
+        printf '.'
+        sleep 5
+    done
+    printf ' ready\n'
 }
 
-# ── Steps ─────────────────────────────────────────────────────────────────────
 step_terraform() {
-  banner "Step 1 — Terraform: provision + patch LXC containers"
-  cd "$TERRAFORM_DIR"
-  terraform init -upgrade
-  terraform apply -auto-approve
-  echo ""
-  echo "  Containers created and lxc.conf patched via null_resource ✓"
+    banner "1. Provision containers and reconcile LXC configuration"
+    tf init
+    if [[ -f "$TERRAFORM_DIR/terraform.tfstate" ]]; then
+        local addresses
+        addresses="$(tf state list)"
+        if grep -Eq '^proxmox_virtual_environment_container\.(master|worker)\[' <<< "$addresses"; then
+            die "Legacy container addresses detected. Follow the README state migration steps first."
+        fi
+    fi
+    banner "Check Proxmox API token permissions"
+    python3 "$SCRIPTS_DIR/bootstrap_access.py" --terraform-dir "$TERRAFORM_DIR" --apply
+    # Review the plan before approving; do not automatically upgrade providers.
+    tf apply
 }
 
 step_wait() {
-  banner "Step 2 — Wait for containers to be SSH-ready"
+    banner "2. Reconcile/start containers and wait for SSH"
+    local nodes name ip vm_id
+    nodes="$(get_nodes)"
+    [[ -n "$nodes" ]] || die "No nodes in Terraform outputs"
 
-  # Verify all containers are running (null_resource starts them,
-  # but this is a safety net in case any are still stopped)
-  echo "  Checking container states..."
-  while read -r vm_id name; do
-    status=$(pct status "$vm_id" 2>&1)
-    echo "  $name (CT $vm_id): $status"
-    if echo "$status" | grep -qi "stopped"; then
-      echo "  ⚠  CT $vm_id stopped — patching lxc.conf and starting..."
-      pct stop "$vm_id" 2>/dev/null || true
-      sleep 2
-      sed -i '/^lxc\./d' /etc/pve/lxc/"${vm_id}".conf
-      {
-        echo 'lxc.apparmor.profile: unconfined'
-        echo 'lxc.cap.drop:'
-        echo 'lxc.cgroup2.devices.allow: a'
-        echo 'lxc.mount.auto: proc:rw sys:rw cgroup:rw'
-        echo 'lxc.mount.entry: /dev/kmsg dev/kmsg none bind,create=file'
-      } >> /etc/pve/lxc/"${vm_id}".conf
-      pct start "$vm_id"
-      echo "  CT $vm_id started ✓"
-    fi
-  done < <(get_vm_ids)
-
-  echo ""
-  echo "  Waiting 25s for SSH services to initialize inside containers..."
-  sleep 25
-
-  clear_known_hosts
-
-  echo ""
-  for ip in $(get_ips); do
-    wait_for_ssh "$ip"
-  done
-  echo ""
-  echo "  All containers reachable ✓"
+    # Recover stopped containers or a changed config using the same routine
+    # as Terraform. A correctly configured running container is untouched.
+    while read -r name ip vm_id; do
+        echo "$name (CT $vm_id)"
+        python3 "$SCRIPTS_DIR/patch_lxc.py" "$vm_id"
+        wait_for_ssh "$ip"
+    done <<< "$nodes"
 }
 
 step_inventory() {
-  banner "Step 3 — Generate Ansible inventory"
-
-  # Write inventory generator to a temp file (can't pipe + heredoc together)
-  cat > /tmp/gen_inventory.py << 'PYEOF'
-import json, sys, os
-
-data = json.load(sys.stdin)
-masters    = data["master_nodes"]["value"]
-workers    = data["worker_nodes"]["value"]
-primary_ip = data["primary_master_ip"]["value"]
-
-ini  = "# Auto-generated by deploy.sh — do not edit\n\n"
-ini += "[masters]\n"
-for v in sorted(masters.values(), key=lambda x: x["hostname"]):
-    ini += f"{v['hostname']}  ansible_host={v['ip']}  ansible_user=root\n"
-ini += "\n[workers]\n"
-for v in sorted(workers.values(), key=lambda x: x["hostname"]):
-    ini += f"{v['hostname']}  ansible_host={v['ip']}  ansible_user=root\n"
-ini += "\n[k8s_cluster:children]\nmasters\nworkers\n"
-ini += (
-    f"\n[k8s_cluster:vars]\n"
-    f"ansible_ssh_common_args='-o StrictHostKeyChecking=no'\n"
-    f"primary_master_ip={primary_ip}\n"
-)
-
-path = os.path.expanduser("~/k8s-proxmox/ansible/inventory/hosts.ini")
-os.makedirs(os.path.dirname(path), exist_ok=True)
-with open(path, "w") as f:
-    f.write(ini)
-
-print(ini)
-print(f"  Written to {path}")
-PYEOF
-
-  cd "$TERRAFORM_DIR"
-  terraform output -json | python3 /tmp/gen_inventory.py
+    banner "3. Generate Ansible inventory"
+    tf output -json | python3 "$SCRIPTS_DIR/inventory.py" inventory --output "$INVENTORY"
 }
 
 step_ansible() {
-  banner "Step 4 — Ansible: configure Kubernetes cluster"
-  # shellcheck disable=SC1090
-  source "$VENV"
-  cd "$ANSIBLE_DIR"
-  ansible-playbook site.yml
+    banner "4. Configure and verify Kubernetes"
+    [[ -s "$INVENTORY" ]] || die "Inventory missing; run --from-step 3 first"
+    (
+        cd "$ANSIBLE_DIR"
+        "$VENV/bin/ansible-playbook" --private-key "$SSH_KEY" site.yml
+    )
 }
 
 step_destroy() {
-  banner "Destroying cluster"
-  mapfile -t IPS < <(get_ips 2>/dev/null || true)
-
-  cd "$TERRAFORM_DIR"
-  terraform destroy -auto-approve
-
-  for ip in "${IPS[@]}"; do
-    ssh-keygen -f "$KNOWN_HOSTS" -R "$ip" 2>/dev/null || true
-    echo "  Cleared SSH key: $ip"
-  done
-  echo ""
-  echo "  Cluster destroyed and SSH keys cleaned ✓"
+    banner "Destroy cluster"
+    local nodes name ip vm_id
+    # An interrupted deployment may not have outputs; destruction still needs
+    # explicit Terraform approval in that case.
+    if ! nodes="$(get_nodes 2>/dev/null)"; then
+        nodes=""
+        echo "No complete inventory available; SSH key cleanup will be skipped."
+    fi
+    tf destroy
+    if [[ -n "$nodes" && -f "$KNOWN_HOSTS" ]]; then
+        while read -r name ip vm_id; do
+            ssh-keygen -f "$KNOWN_HOSTS" -R "$ip" >/dev/null
+        done <<< "$nodes"
+    fi
+    rm -f -- "$INVENTORY"
 }
 
-# ── Entry point ───────────────────────────────────────────────────────────────
+usage() {
+    echo "Usage: $0 [--destroy | --ansible | --from-step {1|2|3|4} | --check-access | --help]"
+}
+
 main() {
-  case "${1:-}" in
-    --destroy)
-      step_destroy
-      ;;
-    --ansible)
-      clear_known_hosts
-      step_inventory
-      step_ansible
-      ;;
-    --from-step)
-      START="${2:-1}"
-      [ "$START" -le 1 ] && step_terraform
-      [ "$START" -le 2 ] && step_wait
-      [ "$START" -le 3 ] && step_inventory
-      [ "$START" -le 4 ] && step_ansible
-      ;;
-    "")
-      step_terraform
-      step_wait
-      step_inventory
-      step_ansible
-      banner "Deployment complete!"
-      MASTER_IP=$(cd "$TERRAFORM_DIR" && terraform output -raw primary_master_ip)
-      echo ""
-      echo "  Check nodes : ssh -i $SSH_KEY root@$MASTER_IP 'kubectl get nodes'"
-      echo "  Jellyfin    : http://$MASTER_IP:30096  (after deploying)"
-      echo ""
-      ;;
-    *)
-      echo "Usage: $0 [--destroy | --ansible | --from-step N]"
-      exit 1
-      ;;
-  esac
+    local start=1
+    case "${1:-}" in
+        "") [[ $# -eq 0 ]] || die "Unexpected arguments" ;;
+        --help|-h) usage; return ;;
+        --check-access)
+            [[ $# -eq 1 ]] || die "Unexpected arguments"
+            require_command terraform
+            require_command python3
+            require_command pveum
+            [[ "$(id -u)" == 0 ]] || die "Access checks require root on the owning Proxmox node"
+            tf init
+            python3 "$SCRIPTS_DIR/bootstrap_access.py" --terraform-dir "$TERRAFORM_DIR"
+            return
+            ;;
+        --destroy)
+            [[ $# -eq 1 ]] || die "Unexpected arguments"
+            require_command terraform
+            require_command python3
+            require_command ssh-keygen
+            step_destroy
+            return
+            ;;
+        --ansible)
+            [[ $# -eq 1 ]] || die "Unexpected arguments"
+            start=3
+            ;;
+        --from-step)
+            [[ $# -eq 2 && "$2" =~ ^[1-4]$ ]] || { usage; exit 1; }
+            start=$2
+            ;;
+        *) usage; exit 1 ;;
+    esac
+
+    require_command terraform
+    require_command python3
+    require_command ssh
+    [[ -x "$VENV/bin/ansible-playbook" ]] || die "Install Ansible into $VENV first"
+    prepare_ssh
+    if (( start <= 2 )); then
+        require_command pct
+        [[ "$(id -u)" == 0 ]] || die "Steps 1 and 2 require root on the owning Proxmox node"
+    fi
+
+    if (( start <= 1 )); then
+        require_command pveum
+        step_terraform
+    fi
+    if (( start <= 2 )); then step_wait; fi
+    if (( start <= 3 )); then step_inventory; fi
+    step_ansible
+    banner "Deployment complete"
 }
 
 main "$@"

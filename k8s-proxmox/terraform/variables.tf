@@ -9,6 +9,11 @@ variable "proxmox_api_token_secret" {
   type      = string
   sensitive = true
 }
+variable "proxmox_insecure" {
+  description = "Allow an untrusted Proxmox API certificate (homelab compatibility)."
+  type        = bool
+  default     = true
+}
 variable "proxmox_node" {
   type    = string
   default = "pve"
@@ -46,6 +51,11 @@ variable "dns_server" {
 variable "master_count" {
   type    = number
   default = 1
+
+  validation {
+    condition     = var.master_count == 1
+    error_message = "This kubeadm workflow supports exactly one control-plane node."
+  }
 }
 variable "master_id_start" {
   type    = number
@@ -76,6 +86,11 @@ variable "master_disk_size" {
 variable "worker_count" {
   type    = number
   default = 2
+
+  validation {
+    condition     = var.worker_count >= 1 && floor(var.worker_count) == var.worker_count
+    error_message = "worker_count must be a positive integer."
+  }
 }
 variable "worker_id_start" {
   type    = number
@@ -100,20 +115,6 @@ variable "worker_memory" {
 variable "worker_disk_size" {
   type    = number
   default = 30
-}
-
-# Kubernetes
-variable "k8s_version" {
-  type    = string
-  default = "1.31"
-}
-variable "pod_network_cidr" {
-  type    = string
-  default = "10.244.0.0/16"
-}
-variable "calico_version" {
-  type    = string
-  default = "3.28.2"
 }
 
 # Access

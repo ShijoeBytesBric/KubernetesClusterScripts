@@ -1,0 +1,78 @@
+name: Validate Kubernetes automation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: k8s-proxmox
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - name: Test host-side scripts
+        run: |
+          bash -n deploy.sh
+          python -m unittest discover -s tests -v
+      - name: Validate Terraform
+        run: |
+          terraform -chdir=terraform fmt -check -diff
+          terraform -chdir=terraform init -backend=false -input=false
+          terraform -chdir=terraform validate
+      - name: Verify access configuration can be evaluated before provisioning
+        run: |
+          cp terraform/terraform.tfvars.example terraform/terraform.tfvars
+          python - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          from bootstrap_access import load_config, required_grants
+          config = load_config(Path("terraform").resolve())
+          assert config["token_id"] == "root@pam!terraform"
+          assert set(config["vm_ids"]) == {200, 210, 211}
+          assert {grant.path for grant in required_grants(config)} == {
+              "/", "/vms/200", "/vms/210", "/vms/211",
+              "/storage/local", "/storage/local-lvm", "/nodes/pve",
+              "/sdn/zones/localnetwork/vmbr0",
+          }
+          assert set(config) == {"token_id", "node", "template_storage", "disk_storage", "bridge", "vm_ids"}
+          PY
+      - name: Validate Ansible
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r requirements.txt
+          .venv/bin/ansible-galaxy collection install -r ansible/requirements.yml
+          cd ansible
+          ../.venv/bin/ansible-playbook --syntax-check -i ../tests/hosts.ini site.yml
+          ANSIBLE_ROLES_PATH="$PWD/roles" ../.venv/bin/ansible-playbook -i localhost, ../tests/test_kubernetes_repository.yml
+      - name: Verify the configured Kubernetes apt repository signature
+        run: |
+          # Use an isolated source and package index. Do not install packages
+          # or change the runner's system apt configuration.
+          minor="$(.venv/bin/python -c 'import yaml; print(yaml.safe_load(open("ansible/group_vars/all.yml"))["k8s_version"])')"
+          repo="https://pkgs.k8s.io/core:/stable:/v${minor}/deb"
+          work="$(mktemp -d)"
+          trap 'sudo rm -rf -- "$work"' EXIT
+          chmod 755 "$work"
+          mkdir -p "$work/lists"
+          curl --fail --silent --show-error --location "$repo/Release.key" --output "$work/kubernetes.asc"
+          chmod 644 "$work/kubernetes.asc"
+          printf 'deb [signed-by=%s] %s/ /\n' "$work/kubernetes.asc" "$repo" > "$work/kubernetes.list"
+          sudo apt-get update \
+            -o "Dir::Etc::sourcelist=$work/kubernetes.list" \
+            -o "Dir::Etc::sourceparts=-" \
+            -o "Dir::State::lists=$work/lists" \
+            -o "APT::Update::Error-Mode=any"

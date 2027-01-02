@@ -1,0 +1,22 @@
+# A previously failed installation can leave an obsolete repository which
+# blocks all APT operations, including installation of system prerequisites.
+# Remove only the project-managed source when its content has changed; an
+# already correct source remains untouched.
+- name: Check for the existing Kubernetes apt source
+  ansible.builtin.stat:
+    path: "{{ k8s_apt_source_path }}"
+  register: k8s_apt_source
+
+- name: Read the existing Kubernetes apt source
+  ansible.builtin.slurp:
+    src: "{{ k8s_apt_source_path }}"
+  register: k8s_apt_source_content
+  when: k8s_apt_source.stat.exists
+
+- name: Remove obsolete Kubernetes apt source before updating package lists
+  ansible.builtin.file:
+    path: "{{ k8s_apt_source_path }}"
+    state: absent
+  when:
+    - k8s_apt_source.stat.exists
+    - (k8s_apt_source_content.content | b64decode | trim) != k8s_apt_source_line

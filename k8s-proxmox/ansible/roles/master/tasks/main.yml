@@ -1,122 +1,118 @@
 - name: Check if cluster already initialized
-  stat:
+  ansible.builtin.stat:
     path: /etc/kubernetes/admin.conf
   register: kubeadm_init_done
 
-- name: Pull kubeadm images
-  shell: kubeadm config images pull
+- name: Read installed kubeadm version
+  ansible.builtin.command: kubeadm version -o short
+  register: kubeadm_release
+  changed_when: false
+  when: not kubeadm_init_done.stat.exists
+
+- name: Pull kubeadm images for the installed version
+  ansible.builtin.command:
+    argv: [kubeadm, config, images, pull, "--kubernetes-version={{ kubeadm_release.stdout }}"]
   when: not kubeadm_init_done.stat.exists
 
 - name: Initialize cluster
-  shell: |
+  ansible.builtin.shell: |
+    set -o pipefail
     kubeadm init \
-      --pod-network-cidr={{ pod_network_cidr }} \
-      --ignore-preflight-errors=all \
+      --kubernetes-version={{ kubeadm_release.stdout | quote }} \
+      --pod-network-cidr={{ pod_network_cidr | quote }} \
+      --ignore-preflight-errors=SystemVerification \
       2>&1 | tee /var/log/kubeadm-init.log
+  args:
+    executable: /bin/bash
   when: not kubeadm_init_done.stat.exists
 
-- name: Create .kube directory
-  file:
+- name: Create root kubeconfig directory
+  ansible.builtin.file:
     path: /root/.kube
     state: directory
-    mode: '0755'
+    mode: "0700"
 
-- name: Copy admin.conf to root kube config
-  copy:
+- name: Copy admin kubeconfig
+  ansible.builtin.copy:
     src: /etc/kubernetes/admin.conf
     dest: /root/.kube/config
-    remote_src: yes
-    mode: '0600'
+    remote_src: true
+    mode: "0600"
 
-- name: Deploy Calico operator
-  shell: kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/projectcalico/calico/v{{ calico_version }}/manifests/tigera-operator.yaml
+- name: Configure Kubernetes networking
   environment:
     KUBECONFIG: /root/.kube/config
+  block:
+    # Newer Calico releases publish CRDs separately from the operator.
+    # Retain the v1 CRD layout used by the existing project.
+    - name: Deploy Calico custom resource definitions
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - apply
+          - --server-side
+          - -f
+          - "https://raw.githubusercontent.com/projectcalico/calico/v{{ calico_version }}/manifests/v1_crd_projectcalico_org.yaml"
+      register: calico_crds
+      changed_when: "'created' in calico_crds.stdout or 'configured' in calico_crds.stdout or 'serverside-applied' in calico_crds.stdout"
 
-- name: Deploy Calico custom resources
-  shell: |
-    cat <<YAML | kubectl apply -f -
-    apiVersion: operator.tigera.io/v1
-    kind: Installation
-    metadata:
-      name: default
-    spec:
-      calicoNetwork:
-        ipPools:
-        - blockSize: 26
-          cidr: {{ pod_network_cidr }}
-          encapsulation: VXLANCrossSubnet
-          natOutgoing: Enabled
-          nodeSelector: all()
-    YAML
-  environment:
-    KUBECONFIG: /root/.kube/config
+    - name: Deploy Calico operator
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - apply
+          - --server-side
+          - -f
+          - "https://raw.githubusercontent.com/projectcalico/calico/v{{ calico_version }}/manifests/tigera-operator.yaml"
+      register: calico_operator
+      changed_when: "'created' in calico_operator.stdout or 'configured' in calico_operator.stdout or 'serverside-applied' in calico_operator.stdout"
 
-- name: Wait for kube-proxy configmap
-  shell: kubectl get configmap kube-proxy -n kube-system
-  environment:
-    KUBECONFIG: /root/.kube/config
-  register: kube_proxy_cm
-  retries: 20
-  delay: 10
-  until: kube_proxy_cm.rc == 0
+    - name: Wait for Calico Installation CRD
+      ansible.builtin.command: kubectl wait --for=condition=Established crd/installations.operator.tigera.io --timeout=120s
+      changed_when: false
 
-- name: Patch kube-proxy for LXC
-  shell: |
-    python3 << 'PYEOF'
-    import json, re, subprocess
+    - name: Configure Calico pod network
+      ansible.builtin.command:
+        argv: [kubectl, apply, -f, "-"]
+        stdin: "{{ lookup('ansible.builtin.template', 'calico-installation.yml.j2') }}"
+      register: calico_installation
+      changed_when: "'created' in calico_installation.stdout or 'configured' in calico_installation.stdout"
 
-    # Get current configmap
-    result = subprocess.run(
-        ['kubectl', 'get', 'configmap', 'kube-proxy', '-n', 'kube-system', '-o', 'json'],
-        capture_output=True, text=True, env={'KUBECONFIG': '/root/.kube/config', 'PATH': '/usr/local/bin:/usr/bin:/bin'}
-    )
-    cm = json.loads(result.stdout)
-    config = cm['data']['config.conf']
+    - name: Read kube-proxy ConfigMap
+      ansible.builtin.command: kubectl get configmap kube-proxy -n kube-system -o json
+      register: kube_proxy_cm
+      changed_when: false
+      retries: 20
+      delay: 5
+      until: kube_proxy_cm.rc == 0
 
-    # Apply fixes
-    config = re.sub(r'maxPerCore: \S+', 'maxPerCore: 0', config)
-    config = re.sub(r'min: \d+', 'min: 0', config)
-    config = re.sub(r'mode: ""', 'mode: "iptables"', config)
+    - name: Parse current kube-proxy configuration
+      ansible.builtin.set_fact:
+        kube_proxy_config: "{{ (kube_proxy_cm.stdout | from_json).data['config.conf'] | from_yaml }}"
 
-    cm['data']['config.conf'] = config
+    - name: Build desired kube-proxy configuration for LXC
+      ansible.builtin.set_fact:
+        kube_proxy_desired: "{{ kube_proxy_config | combine({'conntrack': {'maxPerCore': 0, 'min': 0}, 'mode': 'iptables'}, recursive=true) }}"
 
-    # Write fixed configmap
-    with open('/tmp/kube-proxy-fixed.json', 'w') as f:
-        json.dump(cm, f)
+    - name: Update kube-proxy configuration only when necessary
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - patch
+          - configmap
+          - kube-proxy
+          - -n
+          - kube-system
+          - --type=merge
+          - --patch
+          - "{{ {'data': {'config.conf': kube_proxy_desired | to_nice_yaml}} | to_json }}"
+      register: kube_proxy_patch
+      when: kube_proxy_config != kube_proxy_desired
 
-    print("Patched values:")
-    for line in config.split('\n'):
-        if any(x in line for x in ['maxPerCore', '  min:', 'mode:']):
-            print(line)
-    PYEOF
+    - name: Restart kube-proxy after configuration changes
+      ansible.builtin.command: kubectl rollout restart daemonset/kube-proxy -n kube-system
+      when: kube_proxy_patch is changed
 
-    kubectl apply -f /tmp/kube-proxy-fixed.json
-  environment:
-    KUBECONFIG: /root/.kube/config
-
-- name: Restart kube-proxy pods
-  shell: kubectl rollout restart daemonset/kube-proxy -n kube-system
-  environment:
-    KUBECONFIG: /root/.kube/config
-
-- name: Generate join command
-  shell: kubeadm token create --print-join-command > /joincluster.sh && chmod +x /joincluster.sh
-
-- name: Wait for kube-proxy to be Running
-  shell: kubectl get pods -n kube-system -l k8s-app=kube-proxy --no-headers | grep -v Running | wc -l
-  environment:
-    KUBECONFIG: /root/.kube/config
-  register: proxy_status
-  retries: 20
-  delay: 10
-  until: proxy_status.stdout == "0"
-
-- name: Wait for all control-plane pods to be Running
-  shell: kubectl get pods -n kube-system --field-selector=status.phase!=Running --no-headers | grep -v Completed | wc -l
-  environment:
-    KUBECONFIG: /root/.kube/config
-  register: not_running
-  retries: 40
-  delay: 15
-  until: not_running.stdout == "0"
+    - name: Wait for kube-proxy rollout
+      ansible.builtin.command: kubectl rollout status daemonset/kube-proxy -n kube-system --timeout=300s
+      changed_when: false

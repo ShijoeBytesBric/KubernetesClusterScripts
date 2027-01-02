@@ -1,106 +1,150 @@
-- name: Update apt cache
-  apt:
-    update_cache: yes
-    cache_valid_time: 3600
+- name: Check supported guest operating system
+  ansible.builtin.assert:
+    that:
+      - ansible_distribution == "Ubuntu"
+      - ansible_architecture in ["x86_64", "aarch64"]
+    fail_msg: "Use an Ubuntu amd64 or arm64 LXC template supported by Docker."
 
-- name: Install essential packages
-  apt:
+- name: Check whether kubelet is already configured
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: kubelet_bootstrapped
+
+# A deployment is not a cluster-upgrade workflow. Stop before changing the
+# source or held packages on a node already bootstrapped with another minor.
+- name: Check installed kubeadm on configured nodes
+  ansible.builtin.command: kubeadm version -o short
+  register: existing_kubeadm
+  changed_when: false
+  when: kubelet_bootstrapped.stat.exists
+
+- name: Refuse an implicit Kubernetes minor version upgrade
+  ansible.builtin.assert:
+    that:
+      - existing_kubeadm.stdout.startswith('v' ~ k8s_version ~ '.')
+    fail_msg: "This node is configured for a different Kubernetes minor. Use a supported kubeadm upgrade procedure instead."
+  when: kubelet_bootstrapped.stat.exists
+
+- name: Prepare the Kubernetes apt source before any cache refresh
+  ansible.builtin.import_tasks: prepare_kubernetes_repository.yml
+
+- name: Install system prerequisites
+  ansible.builtin.apt:
     name:
       - curl
       - gnupg
-      - apt-transport-https
       - ca-certificates
-      - net-tools
       - conntrack
       - socat
       - iproute2
     state: present
+    update_cache: true
+    cache_valid_time: 3600
 
-- name: Load kernel modules
-  shell: modprobe {{ item }} || true
-  loop:
-    - overlay
-    - br_netfilter
-
-- name: Set sysctl params
-  sysctl:
+# LXC shares the host kernel; ensure these modules are loaded on Proxmox.
+- name: Set required Kubernetes sysctl parameters
+  ansible.posix.sysctl:
     name: "{{ item.key }}"
     value: "{{ item.value }}"
+    sysctl_set: true
     state: present
-    reload: yes
+    reload: true
+    sysctl_file: /etc/sysctl.d/99-kubernetes.conf
   loop:
-    - { key: 'net.bridge.bridge-nf-call-iptables',  value: '1' }
-    - { key: 'net.bridge.bridge-nf-call-ip6tables', value: '1' }
-    - { key: 'net.ipv4.ip_forward',                 value: '1' }
-  ignore_errors: true
+    - {key: net.bridge.bridge-nf-call-iptables, value: "1"}
+    - {key: net.bridge.bridge-nf-call-ip6tables, value: "1"}
+    - {key: net.ipv4.ip_forward, value: "1"}
 
-- name: Disable swap
-  shell: swapoff -a
-  ignore_errors: true
+- name: Create apt keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
 
-- name: Comment out swap in fstab
-  replace:
-    path: /etc/fstab
-    regexp: '^([^#].*\sswap\s.*)$'
-    replace: '# \1'
+- name: Install Docker repository key
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    dest: /etc/apt/keyrings/docker.asc
+    mode: "0644"
 
-- name: Add Docker apt key
-  shell: |
-    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg --yes
-  args:
-    creates: /etc/apt/keyrings/docker.gpg
-
-- name: Add Docker apt repo
-  shell: |
-    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable" > /etc/apt/sources.list.d/docker.list
-  args:
-    creates: /etc/apt/sources.list.d/docker.list
+- name: Configure Docker repository for the guest Ubuntu release
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/docker.list
+    content: |
+      deb [arch={{ 'amd64' if ansible_architecture == 'x86_64' else 'arm64' }} signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable
+    mode: "0644"
 
 - name: Install containerd
-  apt:
+  ansible.builtin.apt:
     name: containerd.io
     state: present
-    update_cache: yes
+    update_cache: true
 
-- name: Create containerd config directory
-  file:
+- name: Create containerd configuration directory
+  ansible.builtin.file:
     path: /etc/containerd
     state: directory
+    mode: "0755"
 
-- name: Generate and configure containerd config
-  shell: |
-    containerd config default > /etc/containerd/config.toml
-    sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+- name: Read default configuration from installed containerd
+  ansible.builtin.command: containerd config default
+  register: containerd_defaults
+  changed_when: false
 
-- name: Restart containerd
-  systemd:
+- name: Manage containerd configuration with systemd cgroups
+  ansible.builtin.copy:
+    dest: "{{ containerd_config_path }}"
+    content: "{{ containerd_defaults.stdout | replace('SystemdCgroup = false', 'SystemdCgroup = true') }}\n"
+    mode: "0644"
+  notify: Restart containerd
+
+- name: Ensure containerd is enabled and running
+  ansible.builtin.systemd:
     name: containerd
-    state: restarted
-    enabled: yes
+    state: started
+    enabled: true
 
-- name: Add Kubernetes apt key
-  shell: |
-    curl -fsSL https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes.gpg --yes
-  args:
-    creates: /etc/apt/keyrings/kubernetes.gpg
+- name: Apply pending containerd changes before configuring Kubernetes
+  ansible.builtin.meta: flush_handlers
 
-- name: Add Kubernetes apt repo
-  shell: |
-    echo "deb [signed-by=/etc/apt/keyrings/kubernetes.gpg] https://pkgs.k8s.io/core:/stable:/v{{ k8s_version }}/deb/ /" > /etc/apt/sources.list.d/kubernetes.list
-  args:
-    creates: /etc/apt/sources.list.d/kubernetes.list
+- name: Install Kubernetes repository key
+  ansible.builtin.get_url:
+    url: "{{ k8s_apt_repo_url }}/Release.key"
+    dest: "{{ k8s_apt_keyring }}"
+    mode: "0644"
+
+- name: Configure Kubernetes apt repository
+  ansible.builtin.copy:
+    dest: "{{ k8s_apt_source_path }}"
+    content: "{{ k8s_apt_source_line }}\n"
+    mode: "0644"
 
 - name: Install Kubernetes packages
-  apt:
+  ansible.builtin.apt:
     name:
       - kubelet
       - kubeadm
       - kubectl
     state: present
-    update_cache: yes
+    update_cache: true
+
+- name: Read installed Kubernetes package versions
+  ansible.builtin.package_facts:
+    manager: apt
+
+- name: Verify all Kubernetes packages match the configured minor
+  ansible.builtin.assert:
+    that:
+      - item in ansible_facts.packages
+      - ansible_facts.packages[item][0].version.startswith(k8s_version ~ '.')
+    fail_msg: "Installed {{ item }} does not match Kubernetes {{ k8s_version }}. Do not initialize or implicitly upgrade this node."
+  loop:
+    - kubelet
+    - kubeadm
+    - kubectl
 
 - name: Hold Kubernetes packages
-  dpkg_selections:
+  ansible.builtin.dpkg_selections:
     name: "{{ item }}"
     selection: hold
   loop:
@@ -108,12 +152,16 @@
     - kubeadm
     - kubectl
 
-- name: Set kubelet extra args for LXC
-  copy:
+# Do not call swapoff in a container; the Proxmox host owns the shared kernel.
+- name: Configure kubelet swap behavior for LXC
+  ansible.builtin.copy:
     dest: /etc/default/kubelet
-    content: 'KUBELET_EXTRA_ARGS=--fail-swap-on=false'
+    content: |
+      KUBELET_EXTRA_ARGS=--fail-swap-on=false
+    mode: "0644"
+  notify: Restart configured kubelet
 
 - name: Enable kubelet
-  systemd:
+  ansible.builtin.systemd:
     name: kubelet
-    enabled: yes
+    enabled: true
